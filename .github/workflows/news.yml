@@ -1,8 +1,6 @@
 name: news
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "2-57/5 * * * *"
 permissions:
   contents: write
 concurrency:
@@ -23,11 +21,17 @@ jobs:
           import os, json, time, html, re, requests, trafilatura
           import xml.etree.ElementTree as ET
           from email.utils import parsedate_to_datetime
+          from urllib.robotparser import RobotFileParser
 
           FEEDS = {
               "Mundo Deportivo": "https://www.mundodeportivo.com/feed/rss/futbol/fc-barcelona",
-              "MARCA": "https://e00-marca.uecdn.es/rss/futbol/barcelona.xml",
               "AS": "https://feeds.as.com/mrss-s/pages/as/site/as.com/section/futbol/portada/",
+          }
+          PAGES = {
+              "MARCA web": ("https://www.marca.com/futbol/barcelona.html",
+                  r'href="(https://www\.marca\.com/futbol/barcelona/\d{4}/\d{2}/\d{2}/[^"?#]+\.html)'),
+              "AS web": ("https://as.com/noticias/fc-barcelona/",
+                  r'href="((?:https://as\.com)?/futbol/[^"?#]+-n/)"'),
           }
           MODEL = "gemini-3.5-flash-lite"
           UA = {"User-Agent": "liga-news-bot"}
@@ -36,6 +40,15 @@ jobs:
               r = requests.get(url, headers=UA, timeout=30)
               r.raise_for_status()
               return r.content
+
+          robots = {}
+          def allowed(url):
+              root = "/".join(url.split("/")[:3])
+              if root not in robots:
+                  rp = RobotFileParser()
+                  rp.parse(get(root + "/robots.txt").decode("utf-8", "ignore").splitlines())
+                  robots[root] = rp
+              return robots[root].can_fetch("liga-news-bot", url)
 
           def translate(text):
               prompt = ("ترجم الخبر التالي من الإسبانية إلى العربية ترجمة كاملة ودقيقة "
@@ -60,15 +73,27 @@ jobs:
                       raise SystemExit("Telegram error: " + r.text[:300])
                   time.sleep(3)
 
+          seen = json.load(open("seen.json")) if os.path.exists("seen.json") else []
+
           def fresh(item):
               try:
                   return time.time() - parsedate_to_datetime(item.findtext("pubDate")).timestamp() < 86400
               except (TypeError, ValueError):
                   return True
 
-          seen = json.load(open("seen.json")) if os.path.exists("seen.json") else []
+          def new_links(name, links):
+              print(name, "recent items:", len(links))
+              if links and "init:" + name not in seen:
+                  seen.extend(u for u in links[1:] if u not in seen)
+                  seen.append("init:" + name)
+              return list(reversed([u for u in links if u not in seen]))[:10]
 
-          def run(name, feed):
+          def deliver(name, url, text, note):
+              send(translate(text) + "\n\n" + note + "\nالمصدر: " + name + "\n" + url)
+              seen.append(url)
+              time.sleep(5)
+
+          def run_feed(name, feed):
               items = {}
               for it in ET.fromstring(get(feed)).iter("item"):
                   link = (it.findtext("link") or "").strip()
@@ -78,12 +103,7 @@ jobs:
                   desc = re.sub("<[^>]+>", " ", html.unescape(it.findtext("description") or ""))
                   if link and fresh(it):
                       items[link] = title + "\n\n" + desc.strip()
-              links = list(items)
-              print(name, "recent items:", len(links))
-              if links and "init:" + name not in seen:
-                  seen.extend(u for u in links[1:] if u not in seen)
-                  seen.append("init:" + name)
-              for url in list(reversed([u for u in links if u not in seen]))[:3]:
+              for url in new_links(name, list(items)):
                   text, note = items[url], "ملخص فقط، النص الكامل من الرابط"
                   try:
                       full = trafilatura.extract(get(url))
@@ -91,23 +111,41 @@ jobs:
                           text, note = items[url].split("\n")[0] + "\n\n" + full, ""
                   except requests.RequestException as e:
                       print("article blocked:", e)
-                  send(translate(text) + "\n\n" + note + "\nالمصدر: " + name + "\n" + url)
-                  seen.append(url)
-                  time.sleep(5)
+                  deliver(name, url, text, note)
 
-          failed = []
+          def run_page(name, page, pattern):
+              if not allowed(page):
+                  print(name, "not allowed by robots.txt")
+                  return
+              found = re.findall(pattern, get(page).decode("utf-8", "ignore"))
+              links = list(dict.fromkeys(u if u.startswith("http") else "https://as.com" + u for u in found))
+              yesterday = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+              for url in new_links(name, links):
+                  if not allowed(url):
+                      continue
+                  data = get(url)
+                  meta = trafilatura.extract_metadata(data)
+                  full = trafilatura.extract(data)
+                  if not full or (meta and meta.date and meta.date < yesterday):
+                      seen.append(url)
+                      continue
+                  title = (meta.title if meta else "") or ""
+                  deliver(name.replace(" web", ""), url, title + "\n\n" + full, "")
+
           try:
               for name, feed in FEEDS.items():
                   try:
-                      run(name, feed)
+                      run_feed(name, feed)
                   except (requests.RequestException, ET.ParseError) as e:
                       print(name, "failed:", e)
-                      failed.append(name)
+              for name, (page, pattern) in PAGES.items():
+                  try:
+                      run_page(name, page, pattern)
+                  except requests.RequestException as e:
+                      print(name, "blocked:", e)
           finally:
               marks = [u for u in seen if u.startswith("init:")]
               json.dump(marks + [u for u in seen if not u.startswith("init:")][-1500:], open("seen.json", "w"))
-          if failed:
-              raise SystemExit("failed sources: " + ", ".join(failed))
           EOF
           python bot.py
       - name: save
