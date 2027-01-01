@@ -1,10 +1,7 @@
 name: news
-on:
-  workflow_dispatch:
-permissions:
-  contents: write
-concurrency:
-  group: news
+on: {workflow_dispatch: }
+permissions: {contents: write}
+concurrency: {group: news}
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -12,134 +9,85 @@ jobs:
       - uses: actions/checkout@v4
         with: {ref: main}
       - run: pip install requests trafilatura
-      - name: bot
-        env:
+      - env:
           GEMINI: ${{ secrets.GEMINI_API_KEY }}
           TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT: ${{ secrets.CHANNEL_BARCA }}
+        name: bot
         run: |
           cat > bot.py <<'EOF'
-          import os, json, time, html, re, requests, trafilatura
+          import os,json,time,html,re,requests,trafilatura as tf
           import xml.etree.ElementTree as ET
-          from email.utils import parsedate_to_datetime
+          from email.utils import parsedate_to_datetime as pdate
           from urllib.robotparser import RobotFileParser
-
-          FEEDS = {
-              "Mundo Deportivo": "https://www.mundodeportivo.com/feed/rss/futbol/fc-barcelona",
-              "AS": "https://feeds.as.com/mrss-s/pages/as/site/as.com/section/futbol/portada/",
-          }
-          PAGES = {
-              "MARCA web": ("https://www.marca.com/futbol/barcelona.html",
-                  r'href="(https://www\.marca\.com/futbol/barcelona/\d{4}/\d{2}/\d{2}/[^"?#]+\.html)'),
-              "AS web": ("https://as.com/noticias/fc-barcelona/",
-                  r'href="((?:https://as\.com)?/futbol/[^"?#]+-n/)"'),
-          }
-          MODEL = "gemini-3.5-flash-lite"
-          UA = {"User-Agent": "liga-news-bot"}
-
-          def get(url):
-              r = requests.get(url, headers=UA, timeout=30)
-              r.raise_for_status()
-              return r.content
-
-          robots = {}
-          def allowed(url):
-              root = "/".join(url.split("/")[:3])
-              if root not in robots:
-                  rp = RobotFileParser()
-                  rp.parse(get(root + "/robots.txt").decode("utf-8", "ignore").splitlines())
-                  robots[root] = rp
-              return robots[root].can_fetch("liga-news-bot", url)
-
-          def translate(text):
-              prompt = ("ترجم الخبر التالي من الإسبانية إلى العربية ترجمة كاملة ودقيقة "
-                        "دون تلخيص أو إضافة. أول سطر هو العنوان. أرسل الترجمة فقط:\n\n" + text)
-              r = requests.post(
-                  f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
-                  headers={"x-goog-api-key": os.environ["GEMINI"]},
-                  json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=120)
-              if not r.ok:
-                  raise SystemExit(f"Gemini error {r.status_code}: {r.text[:500]}")
-              c = r.json()["candidates"][0]
-              if c.get("finishReason") != "STOP":
-                  raise SystemExit("Gemini stopped: " + str(c.get("finishReason")))
-              return "".join(p.get("text", "") for p in c["content"]["parts"])
-
-          def send(msg):
-              for i in range(0, len(msg), 4000):
-                  r = requests.post(
-                      f"https://api.telegram.org/bot{os.environ['TOKEN']}/sendMessage",
-                      json={"chat_id": os.environ["CHAT"], "text": msg[i:i+4000]}, timeout=30)
-                  if not r.ok:
-                      raise SystemExit("Telegram error: " + r.text[:300])
-                  time.sleep(3)
-
-          seen = json.load(open("seen.json")) if os.path.exists("seen.json") else []
-
-          def fresh(item):
-              try:
-                  return time.time() - parsedate_to_datetime(item.findtext("pubDate")).timestamp() < 86400
-              except (TypeError, ValueError):
-                  return True
-
-          def new_links(name, links):
-              print(name, "recent items:", len(links))
-              if links and "init:" + name not in seen:
-                  seen.extend(u for u in links[1:] if u not in seen)
-                  seen.append("init:" + name)
-              return list(reversed([u for u in links if u not in seen]))[:10]
-
-          def deliver(name, url, text, note):
-              send(translate(text) + "\n\n" + note + "\nالمصدر: " + name + "\n" + url)
-              seen.append(url)
-              time.sleep(5)
-
-          def run_feed(name, feed):
-              items = {}
-              for it in ET.fromstring(get(feed)).iter("item"):
-                  link = (it.findtext("link") or "").strip()
-                  title = it.findtext("title") or ""
-                  if name == "AS" and not re.search("bar[cç]a|barcelona", title + " " + link, re.I):
-                      continue
-                  desc = re.sub("<[^>]+>", " ", html.unescape(it.findtext("description") or ""))
-                  if link and fresh(it):
-                      items[link] = title + "\n\n" + desc.strip()
-              for url in new_links(name, list(items)):
-                  text, note = items[url], "ملخص فقط، النص الكامل من الرابط"
-                  try:
-                      full = trafilatura.extract(get(url))
-                      if full:
-                          text, note = items[url].split("\n")[0] + "\n\n" + full, ""
-                  except requests.RequestException as e:
-                      print("article blocked:", e)
-                  deliver(name, url, text, note)
-
-          def run_page(name, page, pattern):
-              if not allowed(page):
-                  print(name, "not allowed by robots.txt")
-                  return
-              found = re.findall(pattern, get(page).decode("utf-8", "ignore"))
-              links = list(dict.fromkeys(u if u.startswith("http") else "https://as.com" + u for u in found))
-              yesterday = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
-              for url in new_links(name, links):
-                  if not allowed(url):
-                      continue
-                  data = get(url)
-                  meta = trafilatura.extract_metadata(data)
-                  full = trafilatura.extract(data)
-                  if not full or (meta and meta.date and meta.date < yesterday):
-                      seen.append(url)
-                      continue
-                  title = (meta.title if meta else "") or ""
-                  deliver(name.replace(" web", ""), url, title + "\n\n" + full, "")
-
+          E=os.environ; UA={"User-Agent":"liga-news-bot"}; R=requests.RequestException
+          FEEDS={"Mundo Deportivo":"https://www.mundodeportivo.com/feed/rss/futbol/fc-barcelona",
+           "AS":"https://feeds.as.com/mrss-s/pages/as/site/as.com/section/futbol/portada/"}
+          PAGES={"MARCA web":("https://www.marca.com/futbol/barcelona.html",r'href="(https://www\.marca\.com/futbol/barcelona/\d{4}/[^"?#]+\.html)'),
+           "AS web":("https://as.com/noticias/fc-barcelona/",r'href="((?:https://as\.com)?/futbol/[^"?#]+-n/)"')}
+          seen=json.load(open("seen.json")) if os.path.exists("seen.json") else []
+          def get(u):
+           r=requests.get(u,headers=UA,timeout=30); r.raise_for_status(); return r.content
+          def allowed(u):
+           p=RobotFileParser(); p.parse(get("/".join(u.split("/")[:3])+"/robots.txt").decode("utf-8","ignore").splitlines())
+           return p.can_fetch("liga-news-bot",u)
+          def deliver(name,url,text,note=""):
+           r=requests.post("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+            headers={"x-goog-api-key":E["GEMINI"]},timeout=120,json={"contents":[{"parts":[{"text":
+            "ترجم الخبر التالي من الإسبانية إلى العربية ترجمة كاملة ودقيقة دون تلخيص أو إضافة. أول سطر هو العنوان. أرسل الترجمة فقط:\n\n"+text}]}]})
+           if not r.ok: raise SystemExit(f"Gemini {r.status_code}: {r.text[:300]}")
+           c=r.json()["candidates"][0]
+           if c.get("finishReason")!="STOP": raise SystemExit("Gemini stopped")
+           msg="".join(p.get("text","") for p in c["content"]["parts"])+f"\n\n{note}\nالمصدر: {name}\n{url}"
+           for i in range(0,len(msg),4000):
+            t=requests.post(f"https://api.telegram.org/bot{E['TOKEN']}/sendMessage",json={"chat_id":E["CHAT"],"text":msg[i:i+4000]},timeout=30)
+            if not t.ok: raise SystemExit("Telegram: "+t.text[:300])
+           seen.append(url); time.sleep(8)
+          def new(key,links):
+           print(key,"recent items:",len(links))
+           if links and "init:"+key not in seen: seen.extend(links[1:]+["init:"+key])
+           return [u for u in reversed(links) if u not in seen][:10]
+          def feed(name,src):
+           items={}
+           for it in ET.fromstring(get(src)).iter("item"):
+            u=(it.findtext("link") or "").strip(); title=it.findtext("title") or ""
+            if name=="AS" and not re.search("bar[cç]a|barcelona",title+u,re.I): continue
+            try:
+             if time.time()-pdate(it.findtext("pubDate")).timestamp()>86400: continue
+            except (TypeError,ValueError): pass
+            if u: items[u]=title+"\n\n"+re.sub("<[^>]+>"," ",html.unescape(it.findtext("description") or ""))
+           for u in new(name,list(items)):
+            full=None
+            try: full=tf.extract(get(u))
+            except R as e: print("blocked",e)
+            if full: deliver(name,u,items[u].split("\n")[0]+"\n\n"+full)
+            else: deliver(name,u,items[u],"ملخص فقط، النص الكامل من الرابط")
+          def page(key,src):
+           url,pattern=src
+           if not allowed(url): print(key,"not allowed by robots.txt"); return
+           found=re.findall(pattern,get(url).decode("utf-8","ignore"))
+           links=list(dict.fromkeys(u if u.startswith("http") else "https://as.com"+u for u in found))
+           old=time.strftime("%Y-%m-%d",time.gmtime(time.time()-86400))
+           for u in new(key,links):
+            if not allowed(u): continue
+            d=get(u); m=tf.extract_metadata(d); full=tf.extract(d)
+            if not full or (m and m.date and m.date<old): seen.append(u); continue
+            deliver(key.replace(" web",""),u,((m and m.title) or "")+"\n\n"+full)
           try:
-              for name, feed in FEEDS.items():
-                  try:
-                      run_feed(name, feed)
-                  except (requests.RequestException, ET.ParseError) as e:
-                      print(name, "failed:", e)
-              for name, (page, pattern) in PAGES.items():
-                  try:
-                      run_page(name, page, pattern)
-                  except requests.RequestException as
+           for fn,sources in ((feed,FEEDS),(page,PAGES)):
+            for k,v in sources.items():
+             try: fn(k,v)
+             except (R,ET.ParseError) as e: print(k,"failed:",e)
+          finally:
+           marks=[u for u in seen if u.startswith("init:")]
+           json.dump(marks+[u for u in seen if not u.startswith("init:")][-1500:],open("seen.json","w"))
+          EOF
+          python bot.py
+      - name: save
+        if: always()
+        run: |
+          [ -f seen.json ] || exit 0
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+          git add seen.json
+          git diff --cached --quiet || (git commit -m seen && git pull --rebase -X theirs && git push)
