@@ -22,8 +22,13 @@ jobs:
           cat > bot.py <<'EOF'
           import os, json, time, html, re, requests, trafilatura
           import xml.etree.ElementTree as ET
+          from email.utils import parsedate_to_datetime
 
-          FEED = "https://www.mundodeportivo.com/feed/rss/futbol/fc-barcelona"
+          FEEDS = {
+              "Mundo Deportivo": "https://www.mundodeportivo.com/feed/rss/futbol/fc-barcelona",
+              "MARCA": "https://e00-marca.uecdn.es/rss/futbol/barcelona.xml",
+              "AS": "https://feeds.as.com/mrss-s/pages/as/site/as.com/section/futbol/portada/",
+          }
           MODEL = "gemini-3.5-flash-lite"
           UA = {"User-Agent": "liga-news-bot"}
 
@@ -55,25 +60,30 @@ jobs:
                       raise SystemExit("Telegram error: " + r.text[:300])
                   time.sleep(3)
 
-          items = {}
-          for it in ET.fromstring(get(FEED)).iter("item"):
-              link = (it.findtext("link") or "").strip()
-              desc = re.sub("<[^>]+>", " ", html.unescape(it.findtext("description") or ""))
-              if link:
-                  items[link] = (it.findtext("title") or "") + "\n\n" + desc.strip()
-          links = list(items)
-          print("links found:", len(links))
-          if not links:
-              raise SystemExit("no links found")
+          def fresh(item):
+              try:
+                  return time.time() - parsedate_to_datetime(item.findtext("pubDate")).timestamp() < 86400
+              except (TypeError, ValueError):
+                  return True
 
-          if os.path.exists("seen.json"):
-              seen = json.load(open("seen.json"))
-          else:
-              seen = links[1:]
+          seen = json.load(open("seen.json")) if os.path.exists("seen.json") else []
 
-          new = [u for u in links if u not in seen]
-          try:
-              for url in list(reversed(new))[:3]:
+          def run(name, feed):
+              items = {}
+              for it in ET.fromstring(get(feed)).iter("item"):
+                  link = (it.findtext("link") or "").strip()
+                  title = it.findtext("title") or ""
+                  if name == "AS" and not re.search("bar[cç]a|barcelona", title + " " + link, re.I):
+                      continue
+                  desc = re.sub("<[^>]+>", " ", html.unescape(it.findtext("description") or ""))
+                  if link and fresh(it):
+                      items[link] = title + "\n\n" + desc.strip()
+              links = list(items)
+              print(name, "recent items:", len(links))
+              if links and "init:" + name not in seen:
+                  seen.extend(u for u in links[1:] if u not in seen)
+                  seen.append("init:" + name)
+              for url in list(reversed([u for u in links if u not in seen]))[:3]:
                   text, note = items[url], "ملخص فقط، النص الكامل من الرابط"
                   try:
                       full = trafilatura.extract(get(url))
@@ -81,11 +91,23 @@ jobs:
                           text, note = items[url].split("\n")[0] + "\n\n" + full, ""
                   except requests.RequestException as e:
                       print("article blocked:", e)
-                  send(translate(text) + "\n\n" + note + "\nالمصدر: Mundo Deportivo\n" + url)
+                  send(translate(text) + "\n\n" + note + "\nالمصدر: " + name + "\n" + url)
                   seen.append(url)
                   time.sleep(5)
+
+          failed = []
+          try:
+              for name, feed in FEEDS.items():
+                  try:
+                      run(name, feed)
+                  except (requests.RequestException, ET.ParseError) as e:
+                      print(name, "failed:", e)
+                      failed.append(name)
           finally:
-              json.dump(seen[-500:], open("seen.json", "w"))
+              marks = [u for u in seen if u.startswith("init:")]
+              json.dump(marks + [u for u in seen if not u.startswith("init:")][-1500:], open("seen.json", "w"))
+          if failed:
+              raise SystemExit("failed sources: " + ", ".join(failed))
           EOF
           python bot.py
       - name: save
