@@ -20,16 +20,17 @@ jobs:
           CHAT: ${{ secrets.CHANNEL_BARCA }}
         run: |
           cat > bot.py <<'EOF'
-          import os, re, json, time, requests, trafilatura
+          import os, json, time, html, re, requests, trafilatura
+          import xml.etree.ElementTree as ET
 
-          PAGE = "https://www.sport.es/es/barca/"
+          FEED = "https://www.mundodeportivo.com/feed/rss/futbol/fc-barcelona"
           MODEL = "gemini-3.5-flash-lite"
-          UA = {"User-Agent": "Mozilla/5.0"}
+          UA = {"User-Agent": "liga-news-bot"}
 
           def get(url):
               r = requests.get(url, headers=UA, timeout=30)
               r.raise_for_status()
-              return r.text
+              return r.content
 
           def translate(text):
               prompt = ("ترجم الخبر التالي من الإسبانية إلى العربية ترجمة كاملة ودقيقة "
@@ -54,9 +55,13 @@ jobs:
                       raise SystemExit("Telegram error: " + r.text[:300])
                   time.sleep(3)
 
-          found = re.findall(r'href="((?:https://www\.sport\.es)?/es/noticias/barca/[^"?#]*\d{6,})"', get(PAGE))
-          links = list(dict.fromkeys(
-              u if u.startswith("http") else "https://www.sport.es" + u for u in found))
+          items = {}
+          for it in ET.fromstring(get(FEED)).iter("item"):
+              link = (it.findtext("link") or "").strip()
+              desc = re.sub("<[^>]+>", " ", html.unescape(it.findtext("description") or ""))
+              if link:
+                  items[link] = (it.findtext("title") or "") + "\n\n" + desc.strip()
+          links = list(items)
           print("links found:", len(links))
           if not links:
               raise SystemExit("no links found")
@@ -69,12 +74,14 @@ jobs:
           new = [u for u in links if u not in seen]
           try:
               for url in list(reversed(new))[:3]:
-                  data = trafilatura.bare_extraction(get(url), url=url)
-                  if data is not None and not isinstance(data, dict):
-                      data = data.as_dict()
-                  if data and data.get("text"):
-                      ar = translate((data.get("title") or "") + "\n\n" + data["text"])
-                      send(ar + "\n\nالمصدر: SPORT\n" + url)
+                  text, note = items[url], "ملخص فقط، النص الكامل من الرابط"
+                  try:
+                      full = trafilatura.extract(get(url))
+                      if full:
+                          text, note = items[url].split("\n")[0] + "\n\n" + full, ""
+                  except requests.RequestException as e:
+                      print("article blocked:", e)
+                  send(translate(text) + "\n\n" + note + "\nالمصدر: Mundo Deportivo\n" + url)
                   seen.append(url)
                   time.sleep(5)
           finally:
