@@ -1,0 +1,91 @@
+name: news
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "2-57/5 * * * *"
+permissions:
+  contents: write
+concurrency:
+  group: news
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install requests trafilatura
+      - name: bot
+        env:
+          GEMINI: ${{ secrets.GEMINI_API_KEY }}
+          TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT: ${{ secrets.CHANNEL_BARCA }}
+        run: |
+          cat > bot.py <<'EOF'
+          import os, re, json, time, requests, trafilatura
+
+          PAGE = "https://www.sport.es/es/barca/"
+          MODEL = "gemini-3.5-flash-lite"
+          UA = {"User-Agent": "Mozilla/5.0"}
+
+          def get(url):
+              r = requests.get(url, headers=UA, timeout=30)
+              r.raise_for_status()
+              return r.text
+
+          def translate(text):
+              prompt = ("ترجم الخبر التالي من الإسبانية إلى العربية ترجمة كاملة ودقيقة "
+                        "دون تلخيص أو إضافة. أول سطر هو العنوان. أرسل الترجمة فقط:\n\n" + text)
+              r = requests.post(
+                  f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
+                  headers={"x-goog-api-key": os.environ["GEMINI"]},
+                  json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=120)
+              if not r.ok:
+                  raise SystemExit(f"Gemini error {r.status_code}: {r.text[:500]}")
+              c = r.json()["candidates"][0]
+              if c.get("finishReason") != "STOP":
+                  raise SystemExit("Gemini stopped: " + str(c.get("finishReason")))
+              return "".join(p.get("text", "") for p in c["content"]["parts"])
+
+          def send(msg):
+              for i in range(0, len(msg), 4000):
+                  r = requests.post(
+                      f"https://api.telegram.org/bot{os.environ['TOKEN']}/sendMessage",
+                      json={"chat_id": os.environ["CHAT"], "text": msg[i:i+4000]}, timeout=30)
+                  if not r.ok:
+                      raise SystemExit("Telegram error: " + r.text[:300])
+                  time.sleep(3)
+
+          found = re.findall(r'href="((?:https://www\.sport\.es)?/es/noticias/barca/[^"?#]*\d{6,})"', get(PAGE))
+          links = list(dict.fromkeys(
+              u if u.startswith("http") else "https://www.sport.es" + u for u in found))
+          print("links found:", len(links))
+          if not links:
+              raise SystemExit("no links found")
+
+          if os.path.exists("seen.json"):
+              seen = json.load(open("seen.json"))
+          else:
+              seen = links[1:]
+
+          new = [u for u in links if u not in seen]
+          try:
+              for url in list(reversed(new))[:3]:
+                  data = trafilatura.bare_extraction(get(url), url=url)
+                  if data is not None and not isinstance(data, dict):
+                      data = data.as_dict()
+                  if data and data.get("text"):
+                      ar = translate((data.get("title") or "") + "\n\n" + data["text"])
+                      send(ar + "\n\nالمصدر: SPORT\n" + url)
+                  seen.append(url)
+                  time.sleep(5)
+          finally:
+              json.dump(seen[-500:], open("seen.json", "w"))
+          EOF
+          python bot.py
+      - name: save
+        if: always()
+        run: |
+          [ -f seen.json ] || exit 0
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+          git add seen.json
+          git diff --cached --quiet || (git commit -m seen && git push)
