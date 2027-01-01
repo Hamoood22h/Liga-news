@@ -10,6 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: {ref: main}
       - run: pip install requests trafilatura
       - name: bot
         env:
@@ -141,18 +142,4 @@ jobs:
               for name, (page, pattern) in PAGES.items():
                   try:
                       run_page(name, page, pattern)
-                  except requests.RequestException as e:
-                      print(name, "blocked:", e)
-          finally:
-              marks = [u for u in seen if u.startswith("init:")]
-              json.dump(marks + [u for u in seen if not u.startswith("init:")][-1500:], open("seen.json", "w"))
-          EOF
-          python bot.py
-      - name: save
-        if: always()
-        run: |
-          [ -f seen.json ] || exit 0
-          git config user.name bot
-          git config user.email bot@users.noreply.github.com
-          git add seen.json
-          git diff --cached --quiet || (git commit -m seen && git push)
+                  except requests.RequestException as
