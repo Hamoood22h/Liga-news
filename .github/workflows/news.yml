@@ -21,10 +21,11 @@ jobs:
           from email.utils import parsedate_to_datetime as pdate
           from urllib.robotparser import RobotFileParser
           E=os.environ; UA={"User-Agent":"liga-news-bot"}; R=requests.RequestException
+          BARCA="bar[cç]a|barcelona|blaugrana|azulgrana"
           FEEDS={"Mundo Deportivo":"https://www.mundodeportivo.com/feed/rss/futbol/fc-barcelona",
-           "AS":"https://feeds.as.com/mrss-s/pages/as/site/as.com/section/futbol/portada/",
-           "SPORT":"https://news.google.com/rss/search?q=site:sport.es+barça+when:1d&hl=es&gl=ES&ceid=ES:es"}
-          PAGES={"MARCA web":("https://www.marca.com/futbol/barcelona.html",r'href="(https://www\.marca\.com/futbol/barcelona/\d{4}/[^"?#]+\.html)')}
+           "AS":"https://feeds.as.com/mrss-s/pages/as/site/as.com/section/futbol/portada/"}
+          PAGES={"MARCA web":("https://www.marca.com/futbol/barcelona.html",r'href="(https://www\.marca\.com/futbol/barcelona/\d{4}/[^"?#]+\.html)'),
+           "AS web":("https://as.com/noticias/fc-barcelona/",r'href="((?:https://as\.com)?/futbol/[^"?#]+-n/)"')}
           seen=json.load(open("seen.json")) if os.path.exists("seen.json") else []
           def get(u):
            r=requests.get(u,headers=UA,timeout=30); r.raise_for_status(); return r.content
@@ -51,29 +52,31 @@ jobs:
            items={}
            for it in ET.fromstring(get(src)).iter("item"):
             u=(it.findtext("link") or "").strip(); title=it.findtext("title") or ""
-            if name=="AS" and not re.search("bar[cç]a|barcelona",title+u,re.I): continue
+            desc=re.sub("<[^>]+>"," ",html.unescape(it.findtext("description") or ""))
+            if name=="AS" and not re.search(BARCA,title+" "+u+" "+desc,re.I): continue
             try:
              if time.time()-pdate(it.findtext("pubDate")).timestamp()>86400: continue
             except (TypeError,ValueError): pass
-            desc="" if name=="SPORT" else re.sub("<[^>]+>"," ",html.unescape(it.findtext("description") or ""))
             if u: items[u]=title+"\n\n"+desc
            for u in new(name,list(items)):
             full=None
-            if name!="SPORT":
-             try: full=tf.extract(get(u))
-             except R as e: print("blocked",e)
+            try: full=tf.extract(get(u))
+            except R as e: print("blocked",e)
             if full: deliver(name,u,items[u].split("\n")[0]+"\n\n"+full)
-            else: deliver(name,u,items[u],"العنوان أو الملخص فقط، التفاصيل من الرابط")
+            else: deliver(name,u,items[u],"ملخص فقط، النص الكامل من الرابط")
           def page(key,src):
            url,pattern=src
            if not allowed(url): print(key,"not allowed by robots.txt"); return
-           links=list(dict.fromkeys(re.findall(pattern,get(url).decode("utf-8","ignore"))))
+           found=re.findall(pattern,get(url).decode("utf-8","ignore"))
+           links=list(dict.fromkeys(u if u.startswith("http") else "https://as.com"+u for u in found))
            old=time.strftime("%Y-%m-%d",time.gmtime(time.time()-86400))
            for u in new(key,links):
             if not allowed(u): continue
             d=get(u); m=tf.extract_metadata(d); full=tf.extract(d)
-            if not full or (m and m.date and m.date<old): seen.append(u); continue
-            deliver(key.replace(" web",""),u,((m and m.title) or "")+"\n\n"+full)
+            title=(m and m.title) or ""
+            other=key=="AS web" and len(re.findall(BARCA,title+" "+(full or ""),re.I))<2
+            if not full or other or (m and m.date and m.date<old): seen.append(u); continue
+            deliver(key.replace(" web",""),u,title+"\n\n"+full)
           try:
            for fn,sources in ((feed,FEEDS),(page,PAGES)):
             for k,v in sources.items():
