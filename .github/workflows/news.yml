@@ -14,6 +14,7 @@ jobs:
           TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           BARCA_CHAT: ${{ secrets.CHANNEL_BARCA }}
           MADRID_CHAT: ${{ secrets.CHANNEL_MADRID }}
+          ATLETI_CHAT: ${{ secrets.CHANNEL_ATLETI }}
         name: bot
         run: |
           cat > bot.py <<'EOF'
@@ -22,17 +23,16 @@ jobs:
           from email.utils import parsedate_to_datetime as pdate
           from urllib.robotparser import RobotFileParser
           E=os.environ; UA={"User-Agent":"liga-news-bot"}; R=requests.RequestException
-          MD="https://www.mundodeportivo.com/feed/rss/futbol/"
           ASF="https://feeds.as.com/mrss-s/pages/as/site/as.com/section/futbol/portada/"
-          ASL=r'href="((?:https://as\.com)?/futbol/[^"?#]+-n/)"'
-          def marca(s): return ("https://www.marca.com/futbol/"+s+".html",r'href="(https://www\.marca\.com/futbol/'+s+r'/\d{4}/[^"?#]+\.html)')
+          def club(p,chat,rx,md,ma,asp):
+           return {"p":p,"chat":E[chat],"rx":rx,
+            "feeds":{"Mundo Deportivo":"https://www.mundodeportivo.com/feed/rss/futbol/"+md,"AS":ASF},
+            "pages":{"MARCA web":("https://www.marca.com/futbol/"+ma+".html",r'href="(https://www\.marca\.com/futbol/'+ma+r'/\d{4}/[^"?#]+\.html)'),
+             "AS web":("https://as.com/noticias/"+asp+"/",r'href="((?:https://as\.com)?/futbol/[^"?#]+-n/)"')}}
           CLUBS=[
-           {"p":"","chat":E["BARCA_CHAT"],"rx":"bar[cç]a|barcelona|blaugrana|azulgrana",
-            "feeds":{"Mundo Deportivo":MD+"fc-barcelona","AS":ASF},
-            "pages":{"MARCA web":marca("barcelona"),"AS web":("https://as.com/noticias/fc-barcelona/",ASL)}},
-           {"p":"M|","chat":E["MADRID_CHAT"],"rx":"real madrid|madridista|merengue|bernab[eé]u",
-            "feeds":{"Mundo Deportivo":MD+"real-madrid","AS":ASF},
-            "pages":{"MARCA web":marca("real-madrid"),"AS web":("https://as.com/noticias/real-madrid/",ASL)}}]
+           club("","BARCA_CHAT","bar[cç]a|barcelona|blaugrana|azulgrana","fc-barcelona","barcelona","fc-barcelona"),
+           club("M|","MADRID_CHAT","real madrid|madridista|merengue|bernab[eé]u","real-madrid","real-madrid","real-madrid"),
+           club("A|","ATLETI_CHAT",r"atl[eé]tico de madrid|el atl[eé]tico|\batleti\b|colchonero|rojiblanco","atletico-madrid","atletico","atletico-madrid")]
           seen=json.load(open("seen.json")) if os.path.exists("seen.json") else []
           cache={}
           def get(u):
@@ -98,7 +98,7 @@ jobs:
               except (R,ET.ParseError) as e: print(C["p"],k,"failed:",e)
           finally:
            marks=[u for u in seen if "init:" in u]
-           json.dump(marks+[u for u in seen if "init:" not in u][-3000:],open("seen.json","w"))
+           json.dump(marks+[u for u in seen if "init:" not in u][-4000:],open("seen.json","w"))
           EOF
           python bot.py
       - name: save
