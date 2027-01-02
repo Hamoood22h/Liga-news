@@ -59,7 +59,7 @@ jobs:
           def new(C,key,links):
            p=C["p"]; mark=p+"init:"+key
            print(p,key,"recent items:",len(links))
-           if links and mark not in seen: seen.extend([p+u for u in links[1:]]+[mark])
+           if links and mark not in seen: seen.extend([p+u for u in links]+[mark])
            return [u for u in reversed(links) if p+u not in seen][:10]
           def feed(C,name,src):
            items={}
@@ -68,7 +68,7 @@ jobs:
             desc=re.sub("<[^>]+>"," ",html.unescape(it.findtext("description") or ""))
             if name=="AS" and not re.search(C["rx"],title+" "+u+" "+desc,re.I): continue
             try:
-             if time.time()-pdate(it.findtext("pubDate")).timestamp()>86400: continue
+             if time.time()-pdate(it.findtext("pubDate")).timestamp()>7200: continue
             except (TypeError,ValueError): pass
             if u: items[u]=title+"\n\n"+desc
            for u in new(C,name,list(items)):
@@ -85,7 +85,9 @@ jobs:
            old=time.strftime("%Y-%m-%d",time.gmtime(time.time()-86400))
            for u in new(C,key,links):
             if not allowed(u): continue
-            d=get(u); m=tf.extract_metadata(d); full=tf.extract(d)
+            try: d=get(u)
+            except R as e: print("blocked",e); seen.append(C["p"]+u); continue
+            m=tf.extract_metadata(d); full=tf.extract(d)
             title=(m and m.title) or ""
             other=key=="AS web" and len(re.findall(C["rx"],title+" "+(full or ""),re.I))<2
             if not full or other or (m and m.date and m.date<old): seen.append(C["p"]+u); continue
