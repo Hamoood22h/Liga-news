@@ -34,24 +34,31 @@ jobs:
            club("M|","MADRID_CHAT","real madrid|madridista|merengue|bernab[eé]u","real-madrid","real-madrid","real-madrid"),
            club("A|","ATLETI_CHAT",r"atl[eé]tico de madrid|el atl[eé]tico|\batleti\b|colchonero|rojiblanco","atletico-madrid","atletico","atletico-madrid")]
           seen=json.load(open("seen.json")) if os.path.exists("seen.json") else []
-          cache={}
+          cache={}; busy=[]
           def get(u):
            r=requests.get(u,headers=UA,timeout=30); r.raise_for_status(); return r.content
           def allowed(u):
            p=RobotFileParser(); p.parse(get("/".join(u.split("/")[:3])+"/robots.txt").decode("utf-8","ignore").splitlines())
            return p.can_fetch("liga-news-bot",u)
           def translate(url,text):
-           if url not in cache:
+           if url in cache: return cache[url]
+           if busy: return None
+           for i in range(3):
             r=requests.post("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
              headers={"x-goog-api-key":E["GEMINI"]},timeout=120,json={"contents":[{"parts":[{"text":
              "ترجم الخبر التالي من الإسبانية إلى العربية ترجمة كاملة ودقيقة دون تلخيص أو إضافة. أول سطر هو العنوان. أرسل الترجمة فقط:\n\n"+text}]}]})
-            if not r.ok: raise SystemExit(f"Gemini {r.status_code}: {r.text[:300]}")
-            c=r.json()["candidates"][0]
-            if c.get("finishReason")!="STOP": raise SystemExit("Gemini stopped")
-            cache[url]="".join(p.get("text","") for p in c["content"]["parts"])
+            if r.status_code<500: break
+            print("Gemini busy",r.status_code); time.sleep(15)
+           if r.status_code>=500: busy.append(1); return None
+           if not r.ok: raise SystemExit(f"Gemini {r.status_code}: {r.text[:300]}")
+           c=r.json()["candidates"][0]
+           if c.get("finishReason")!="STOP": print("Gemini stopped",url); return None
+           cache[url]="".join(p.get("text","") for p in c["content"]["parts"])
            return cache[url]
           def deliver(C,name,url,text,note=""):
-           msg=translate(url,text)+f"\n\n{note}\nالمصدر: {name}\n{url}"
+           ar=translate(url,text)
+           if not ar: return
+           msg=ar+f"\n\n{note}\nالمصدر: {name}\n{url}"
            for i in range(0,len(msg),4000):
             t=requests.post(f"https://api.telegram.org/bot{E['TOKEN']}/sendMessage",json={"chat_id":C["chat"],"text":msg[i:i+4000]},timeout=30)
             if not t.ok: raise SystemExit("Telegram: "+t.text[:300])
